@@ -207,6 +207,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
         self._encode_graphs_failed = False
+        self._encode_graph_weights = None
 
     @staticmethod
     def _channels_last_decoder(decoder):
@@ -233,8 +234,31 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.decoder.reset_causal_decode_state()
         self.fast_decoder.reset_causal_decode_state()
 
+    def _encode_graphs_usable(self) -> bool:
+        if (
+            self._encode_graphs_failed
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        tensors = (
+            *self.encoder.parameters(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        )
+        invalid = self.layerwise_offload_managers or not all(
+            t.is_cuda for t in tensors
+        )
+        # graphs read weights by address; offload, reload or replacement moves them
+        weights = None if invalid else tuple(t.data_ptr() for t in tensors)
+        if weights != self._encode_graph_weights:
+            self._encode_graphs.clear()
+            self._encode_shapes.clear()
+            self._encode_graph_weights = weights
+        return not invalid
+
     def _encode_tile(self, pixels):
-        if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
+        if pixels.is_cuda and pixels.size(2) > 1 and self._encode_graphs_usable():
             return self._graphed_encode_tile(pixels)
         posterior = self.encoder.encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
@@ -267,6 +291,9 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             except RuntimeError as exc:
                 logger.warning("Vidu S3 VAE encode graph capture failed: %s", exc)
                 self._encode_graphs_failed = True
+                self._encode_graphs.clear()
+                self._encode_shapes.clear()
+                self._encode_graph_weights = None
                 return self._encode_tile_uncached(pixels.contiguous())
             self._encode_graphs[key] = entry
             while len(self._encode_graphs) > _ENCODE_GRAPHS:

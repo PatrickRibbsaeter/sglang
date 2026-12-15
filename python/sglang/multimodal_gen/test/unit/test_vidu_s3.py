@@ -548,3 +548,146 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+def _make_vidu_graph_test_harness(monkeypatch):
+    import types
+    from collections import OrderedDict
+
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3 as vidu_mod
+
+    class _FakeCuda(torch.Tensor):
+        is_cuda = property(lambda _self: True)
+
+    def cuda_view(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCuda)
+
+    class _FakeEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = cuda_view(torch.full((1, 1, 1, 1, 1), 2.0))
+
+        def parameters(self, recurse: bool = True):
+            return iter((self.weight,))
+
+        def encode(self, px):
+            return SimpleNamespace(
+                mode=lambda: px.as_subclass(torch.Tensor)
+                * self.weight.as_subclass(torch.Tensor)
+            )
+
+    captures: list[int] = []
+    replays: list[int] = []
+
+    codec = object.__new__(vidu_mod.ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.encoder = _FakeEncoder()
+    codec.encoder_mean = cuda_view(torch.zeros(1, 1, 1, 1, 1))
+    codec.encoder_inv_std = cuda_view(torch.ones(1, 1, 1, 1, 1))
+    codec._encode_graphs = OrderedDict()
+    codec._encode_shapes = set()
+    codec._encode_graphs_failed = False
+    codec._encode_graph_weights = None
+    codec.layerwise_offload_managers = []
+    codec._encode_tile_uncached = types.MethodType(
+        lambda self, px: (
+            self.encoder.encode(px).mode() - self.encoder_mean.as_subclass(torch.Tensor)
+        )
+        * self.encoder_inv_std.as_subclass(torch.Tensor),
+        codec,
+    )
+
+    def fake_capture(self, pixels):
+        captures.append(1)
+        static = cuda_view(pixels.as_subclass(torch.Tensor).clone())
+        out = cuda_view(torch.empty_like(static.as_subclass(torch.Tensor)))
+        snap = (
+            self.encoder.weight.as_subclass(torch.Tensor).clone(),
+            self.encoder_mean.as_subclass(torch.Tensor).clone(),
+            self.encoder_inv_std.as_subclass(torch.Tensor).clone(),
+        )
+        graph = SimpleNamespace(
+            replay=lambda: (
+                replays.append(1),
+                out.as_subclass(torch.Tensor).copy_(
+                    (static.as_subclass(torch.Tensor) * snap[0] - snap[1]) * snap[2]
+                ),
+            )
+        )
+        return graph, static, out
+
+    monkeypatch.setattr(vidu_mod.ViduS3VideoCodec, "_capture_encode_tile", fake_capture)
+    monkeypatch.setattr(vidu_mod, "_ENCODE_GRAPH_MIN_FREE", 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (1 << 30, 1 << 30))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    return codec, cuda_view, captures, replays
+
+
+def test_vidu_s3_encode_tile_invalidates_graphs_on_weight_move(monkeypatch):
+    codec, cuda_view, captures, replays = _make_vidu_graph_test_harness(monkeypatch)
+    pixels = cuda_view(torch.full((1, 1, 2, 4, 4), 3.0))
+
+    # Warmup -> capture -> replay on identical weight pointers.
+    y1 = codec._encode_tile(pixels)
+    y2 = codec._encode_tile(pixels)
+    y3 = codec._encode_tile(pixels)
+    assert len(captures) == 1 and len(replays) == 2
+    assert torch.equal(y1.as_subclass(torch.Tensor), y2.as_subclass(torch.Tensor))
+    assert torch.equal(y1.as_subclass(torch.Tensor), y3.as_subclass(torch.Tensor))
+
+    # Moving encoder weight or normalization buffer invalidates stale graphs.
+    codec.encoder.weight = cuda_view(torch.full((1, 1, 1, 1, 1), 5.0))
+    y4 = codec._encode_tile(pixels)
+    assert len(replays) == 2 and len(captures) == 1
+    assert torch.allclose(y4.as_subclass(torch.Tensor), torch.full((1, 1, 2, 4, 4), 15.0))
+
+    y5 = codec._encode_tile(pixels)
+    assert len(captures) == 2 and len(replays) == 3
+    assert torch.allclose(y5.as_subclass(torch.Tensor), torch.full((1, 1, 2, 4, 4), 15.0))
+
+    codec.encoder_mean = cuda_view(torch.full((1, 1, 1, 1, 1), 1.0))
+    y6 = codec._encode_tile(pixels)
+    assert len(replays) == 3
+    assert torch.allclose(y6.as_subclass(torch.Tensor), torch.full((1, 1, 2, 4, 4), 14.0))
+
+
+def test_vidu_s3_encode_tile_offload_compile_capture_and_single_frame_stay_eager(
+    monkeypatch,
+):
+    codec, cuda_view, captures, replays = _make_vidu_graph_test_harness(monkeypatch)
+    single = cuda_view(torch.full((1, 1, 1, 4, 4), 3.0))
+    assert torch.allclose(
+        codec._encode_tile(single).as_subclass(torch.Tensor),
+        torch.full((1, 1, 1, 4, 4), 6.0),
+    )
+    assert captures == [] and replays == []
+
+    pixels = cuda_view(torch.full((1, 1, 2, 4, 4), 2.0))
+    codec._encode_tile(pixels)
+    codec._encode_tile(pixels)
+    assert len(captures) == 1 and len(replays) == 1
+
+    for mod, attr in (
+        (torch.compiler, "is_compiling"),
+        (torch.cuda, "is_current_stream_capturing"),
+    ):
+        monkeypatch.setattr(mod, attr, lambda: True)
+        codec._encode_tile(pixels)
+        assert len(replays) == 1
+        monkeypatch.setattr(mod, attr, lambda: False)
+
+    codec.layerwise_offload_managers = [object()]
+    codec._encode_tile(pixels)
+    assert len(replays) == 1 and not codec._encode_graphs and codec._encode_graph_weights is None
+
+    codec.layerwise_offload_managers = []
+    codec._encode_tile(pixels)
+    codec._encode_tile(pixels)
+    assert len(captures) == 2 and len(replays) == 2
+    codec.encoder_mean = torch.zeros(1, 1, 1, 1, 1)
+    y_cpu = codec._encode_tile(pixels)
+    assert len(replays) == 2 and not codec._encode_graphs
+    assert torch.allclose(y_cpu, torch.full((1, 1, 2, 4, 4), 4.0))
+
+
